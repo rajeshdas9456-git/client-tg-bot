@@ -223,6 +223,13 @@ class Database:
             )
         """)
 
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
         conn.commit()
         conn.close()
 
@@ -583,11 +590,113 @@ class Database:
         conn.close()
         return [dict(r) for r in rows]
 
+    def get_all_products_admin(self) -> List[Dict]:
+        conn = self._connect()
+        c = self._cursor(conn)
+        c.execute("SELECT * FROM products ORDER BY id")
+        rows = c.fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def update_product(
+        self,
+        product_id: int,
+        name: Optional[str] = None,
+        group_name: Optional[str] = None,
+        description: Optional[str] = None,
+        status: Optional[str] = None,
+        use_api: Optional[int] = None,
+        api_version: Optional[str] = None,
+    ):
+        fields, params = [], []
+        for col, val in [
+            ("name", name),
+            ("group_name", group_name),
+            ("description", description),
+            ("status", status),
+            ("use_api", use_api),
+            ("api_version", api_version),
+        ]:
+            if val is not None:
+                fields.append(f"{col} = ?")
+                params.append(val)
+        if not fields:
+            return
+        params.append(product_id)
+        conn = self._connect()
+        c = self._cursor(conn)
+        c.execute(self._q(f"UPDATE products SET {', '.join(fields)} WHERE id = ?"), tuple(params))
+        conn.commit()
+        conn.close()
+
+    def update_plan(
+        self,
+        plan_id: int,
+        plan_name: Optional[str] = None,
+        price: Optional[float] = None,
+        api_hours: Optional[int] = None,
+    ):
+        fields, params = [], []
+        for col, val in [("plan_name", plan_name), ("price", price), ("api_hours", api_hours)]:
+            if val is not None:
+                fields.append(f"{col} = ?")
+                params.append(val)
+        if not fields:
+            return
+        params.append(plan_id)
+        conn = self._connect()
+        c = self._cursor(conn)
+        c.execute(self._q(f"UPDATE product_plans SET {', '.join(fields)} WHERE id = ?"), tuple(params))
+        conn.commit()
+        conn.close()
+
+    def delete_plan(self, plan_id: int):
+        conn = self._connect()
+        c = self._cursor(conn)
+        c.execute(self._q("DELETE FROM product_plans WHERE id = ?"), (plan_id,))
+        conn.commit()
+        conn.close()
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        conn = self._connect()
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT value FROM settings WHERE key = ?"), (key,))
+        row = c.fetchone()
+        conn.close()
+        return self._scalar(row, default) if row else default
+
+    def set_setting(self, key: str, value: str):
+        conn = self._connect()
+        c = self._cursor(conn)
+        if self.use_postgres:
+            c.execute(
+                "INSERT INTO settings (key, value) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (key, value),
+            )
+        else:
+            c.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+        conn.commit()
+        conn.close()
+
     def _generate_ref_code(self) -> str:
         return "ANIK" + "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
 
 
 db = Database(DB_NAME)
+
+
+def load_settings_from_db():
+    global STORE_NAME, UPI_ID, SUPPORT_USERNAME
+    STORE_NAME = db.get_setting("store_name", STORE_NAME) or STORE_NAME
+    UPI_ID = db.get_setting("upi_id", UPI_ID) or UPI_ID
+    SUPPORT_USERNAME = db.get_setting("support_username", SUPPORT_USERNAME) or SUPPORT_USERNAME
+
+
+load_settings_from_db()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -736,6 +845,19 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="HTML")
 
 
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not is_admin(user_id):
+        await update.message.reply_text("❌ Unauthorized! Admin only.")
+        return
+
+    await update.message.reply_text(
+        "⚙️ <b>Admin Panel</b>\n\nWelcome to the admin dashboard.",
+        reply_markup=get_admin_keyboard(),
+        parse_mode="HTML"
+    )
+
+
 # ═══════════════════════════════════════════════════════════════════
 # CALLBACK HANDLER
 # ═══════════════════════════════════════════════════════════════════
@@ -854,9 +976,50 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_admin_products(query)
     elif data == "admin_add_product":
         await start_add_product(query, context)
+    elif data.startswith("admin_prod:"):
+        product_id = int(data.replace("admin_prod:", ""))
+        await show_admin_product_detail(query, product_id)
+    elif data.startswith("edit_prod_name:"):
+        product_id = int(data.replace("edit_prod_name:", ""))
+        await start_edit_product_field(query, context, product_id, "name")
+    elif data.startswith("edit_prod_desc:"):
+        product_id = int(data.replace("edit_prod_desc:", ""))
+        await start_edit_product_field(query, context, product_id, "desc")
+    elif data.startswith("toggle_prod_status:"):
+        product_id = int(data.replace("toggle_prod_status:", ""))
+        await toggle_product_status(query, product_id)
+    elif data.startswith("toggle_prod_api:"):
+        product_id = int(data.replace("toggle_prod_api:", ""))
+        await toggle_product_api(query, product_id)
+    elif data.startswith("admin_prod_plans:"):
+        product_id = int(data.replace("admin_prod_plans:", ""))
+        await show_admin_product_plans(query, product_id)
+    elif data.startswith("admin_add_plan:"):
+        product_id = int(data.replace("admin_add_plan:", ""))
+        await start_add_plan(query, context, product_id)
+    elif data.startswith("admin_plan:"):
+        parts = data.replace("admin_plan:", "").split(":")
+        await show_admin_plan_detail(query, int(parts[0]), int(parts[1]))
+    elif data.startswith("edit_plan_name:"):
+        parts = data.replace("edit_plan_name:", "").split(":")
+        await start_edit_plan_field(query, context, int(parts[0]), int(parts[1]), "name")
+    elif data.startswith("edit_plan_price:"):
+        parts = data.replace("edit_plan_price:", "").split(":")
+        await start_edit_plan_field(query, context, int(parts[0]), int(parts[1]), "price")
+    elif data.startswith("edit_plan_hours:"):
+        parts = data.replace("edit_plan_hours:", "").split(":")
+        await start_edit_plan_field(query, context, int(parts[0]), int(parts[1]), "hours")
+    elif data.startswith("del_plan:"):
+        parts = data.replace("del_plan:", "").split(":")
+        await delete_plan_action(query, int(parts[0]), int(parts[1]))
     elif data.startswith("del_prod:"):
         product_id = int(data.replace("del_prod:", ""))
         await delete_product(query, product_id)
+    elif data == "admin_settings":
+        await show_admin_settings(query)
+    elif data.startswith("edit_setting:"):
+        key = data.replace("edit_setting:", "")
+        await start_edit_setting(query, context, key)
     elif data == "admin_coupons":
         await show_admin_coupons(query)
     elif data == "admin_add_coupon":
@@ -1314,6 +1477,22 @@ Share your link and start earning!"""
 # ADMIN PANEL
 # ═══════════════════════════════════════════════════════════════════
 
+def get_admin_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton("📊 Dashboard", callback_data="admin_dashboard")],
+        [InlineKeyboardButton("👥 Users", callback_data="admin_users"),
+         InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
+        [InlineKeyboardButton("💰 Wallet Requests", callback_data="admin_wallet_reqs")],
+        [InlineKeyboardButton("🛍️ Products & Plans", callback_data="admin_products"),
+         InlineKeyboardButton("🎁 Coupons", callback_data="admin_coupons")],
+        [InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast"),
+         InlineKeyboardButton("➕ Add Balance", callback_data="admin_add_balance")],
+        [InlineKeyboardButton("⚙️ Bot Settings", callback_data="admin_settings")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="back:main")]
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
 async def show_admin(query):
     if not is_admin(query.from_user.id):
         await query.answer("Unauthorized!", show_alert=True)
@@ -1323,21 +1502,9 @@ async def show_admin(query):
 
 Welcome to the admin dashboard."""
 
-    buttons = [
-        [InlineKeyboardButton("📊 Dashboard", callback_data="admin_dashboard")],
-        [InlineKeyboardButton("👥 Users", callback_data="admin_users"),
-         InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
-        [InlineKeyboardButton("💰 Wallet Requests", callback_data="admin_wallet_reqs")],
-        [InlineKeyboardButton("🛍️ Products", callback_data="admin_products"),
-         InlineKeyboardButton("🎁 Coupons", callback_data="admin_coupons")],
-        [InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast"),
-         InlineKeyboardButton("➕ Add Balance", callback_data="admin_add_balance")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="back:main")]
-    ]
-
     await query.edit_message_text(
         text,
-        reply_markup=InlineKeyboardMarkup(buttons),
+        reply_markup=get_admin_keyboard(),
         parse_mode="HTML"
     )
 
@@ -1533,14 +1700,14 @@ async def show_admin_products(query):
     if not is_admin(query.from_user.id):
         return
 
-    products = db.get_products()
-    text = "🛍️ <b>Products</b>\n\n"
+    products = db.get_all_products_admin()
+    text = "🛍️ <b>Products & Panels</b>\n\nSelect a product to edit name, description, price, or time:"
 
     buttons = []
     for p in products:
-        text += f"📦 {p['name']} ({p['group_name']})\n"
+        status_icon = "🟢" if p["status"] == "active" else "🔴"
         buttons.append([
-            InlineKeyboardButton(f"🗑️ Delete {p['name']}", callback_data=f"del_prod:{p['id']}")
+            InlineKeyboardButton(f"{status_icon} {p['name']} ({p['group_name']})", callback_data=f"admin_prod:{p['id']}")
         ])
 
     buttons.append([InlineKeyboardButton("➕ Add Product", callback_data="admin_add_product")])
@@ -1549,6 +1716,216 @@ async def show_admin_products(query):
     await query.edit_message_text(
         text,
         reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode="HTML"
+    )
+
+
+async def show_admin_product_detail(query, product_id: int):
+    if not is_admin(query.from_user.id):
+        return
+
+    product = db.get_product(product_id)
+    if not product:
+        await query.answer("Product not found!", show_alert=True)
+        await show_admin_products(query)
+        return
+
+    plans = db.get_product_plans(product_id)
+    api_mode = f"API ({product.get('api_version', 'v2')})" if product.get("use_api") else "Manual"
+    plan_lines = "\n".join(
+        f"  • {pl['plan_name']} — {format_currency(pl['price'])} ({pl.get('api_hours') or 0}h)"
+        for pl in plans
+    ) or "  No plans"
+
+    text = (
+        f"📦 <b>{product['name']}</b>\n\n"
+        f"📂 Category: {product['group_name']}\n"
+        f"📌 Status: <b>{product['status']}</b>\n"
+        f"🔌 Mode: <b>{api_mode}</b>\n"
+        f"📝 Description:\n{product.get('description') or 'N/A'}\n\n"
+        f"📋 <b>Plans:</b>\n{plan_lines}"
+    )
+
+    buttons = [
+        [InlineKeyboardButton("✏️ Edit Name", callback_data=f"edit_prod_name:{product_id}"),
+         InlineKeyboardButton("📝 Edit Description", callback_data=f"edit_prod_desc:{product_id}")],
+        [InlineKeyboardButton("💰 Edit Plans (Price/Time)", callback_data=f"admin_prod_plans:{product_id}")],
+        [InlineKeyboardButton("🔄 Toggle Status", callback_data=f"toggle_prod_status:{product_id}"),
+         InlineKeyboardButton("🔌 Switch API Mode", callback_data=f"toggle_prod_api:{product_id}")],
+        [InlineKeyboardButton("🗑️ Delete Product", callback_data=f"del_prod:{product_id}")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="admin_products")]
+    ]
+
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+
+
+async def start_edit_product_field(query, context, product_id: int, field: str):
+    if not is_admin(query.from_user.id):
+        return
+    context.user_data["edit_prod_id"] = product_id
+    context.user_data["state"] = f"await_edit_prod_{field}"
+    label = "new Product Name" if field == "name" else "new Product Description (send '-' to clear)"
+    await query.edit_message_text(
+        f"✏️ Send {label}:",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]),
+        parse_mode="HTML"
+    )
+
+
+async def toggle_product_status(query, product_id: int):
+    if not is_admin(query.from_user.id):
+        return
+    product = db.get_product(product_id)
+    if not product:
+        return
+    new_status = "inactive" if product["status"] == "active" else "active"
+    db.update_product(product_id, status=new_status)
+    await query.answer(f"Status: {new_status}")
+    await show_admin_product_detail(query, product_id)
+
+
+async def toggle_product_api(query, product_id: int):
+    if not is_admin(query.from_user.id):
+        return
+    product = db.get_product(product_id)
+    if not product:
+        return
+    if product.get("use_api") and product.get("api_version") == "v2":
+        db.update_product(product_id, use_api=1, api_version="v1")
+        label = "API v1 (Android ID)"
+    elif product.get("use_api") and product.get("api_version") == "v1":
+        db.update_product(product_id, use_api=0, api_version="v2")
+        label = "Manual"
+    else:
+        db.update_product(product_id, use_api=1, api_version="v2")
+        label = "API v2"
+    await query.answer(f"Mode: {label}")
+    await show_admin_product_detail(query, product_id)
+
+
+async def show_admin_product_plans(query, product_id: int):
+    if not is_admin(query.from_user.id):
+        return
+    product = db.get_product(product_id)
+    plans = db.get_product_plans(product_id)
+    if not product:
+        await show_admin_products(query)
+        return
+
+    buttons = []
+    for pl in plans:
+        hrs = pl.get("api_hours") or 0
+        buttons.append([
+            InlineKeyboardButton(
+                f"📋 {pl['plan_name']} | {format_currency(pl['price'])} | {hrs}h",
+                callback_data=f"admin_plan:{product_id}:{pl['id']}"
+            )
+        ])
+    buttons.append([InlineKeyboardButton("➕ Add New Plan", callback_data=f"admin_add_plan:{product_id}")])
+    buttons.append([InlineKeyboardButton("⬅️ Back", callback_data=f"admin_prod:{product_id}")])
+
+    await query.edit_message_text(
+        f"📋 <b>Plans for {product['name']}</b>\n\nSelect a plan to edit price or time:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode="HTML"
+    )
+
+
+async def show_admin_plan_detail(query, product_id: int, plan_id: int):
+    if not is_admin(query.from_user.id):
+        return
+    plan = db.get_plan(plan_id)
+    if not plan:
+        await query.answer("Plan not found!", show_alert=True)
+        await show_admin_product_plans(query, product_id)
+        return
+
+    text = (
+        f"📋 <b>Plan Details</b>\n\n"
+        f"🏷️ Name: <b>{plan['plan_name']}</b>\n"
+        f"💰 Price: <b>{format_currency(plan['price'])}</b>\n"
+        f"⏱️ API Time (Hours): <b>{plan.get('api_hours') or 'Auto'}</b>"
+    )
+    buttons = [
+        [InlineKeyboardButton("🏷️ Edit Name", callback_data=f"edit_plan_name:{product_id}:{plan_id}"),
+         InlineKeyboardButton("💰 Edit Price", callback_data=f"edit_plan_price:{product_id}:{plan_id}")],
+        [InlineKeyboardButton("⏱️ Edit Time (Hours)", callback_data=f"edit_plan_hours:{product_id}:{plan_id}"),
+         InlineKeyboardButton("🗑️ Delete Plan", callback_data=f"del_plan:{product_id}:{plan_id}")],
+        [InlineKeyboardButton("⬅️ Back", callback_data=f"admin_prod_plans:{product_id}")]
+    ]
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+
+
+async def start_edit_plan_field(query, context, product_id: int, plan_id: int, field: str):
+    if not is_admin(query.from_user.id):
+        return
+    context.user_data["edit_plan_prod_id"] = product_id
+    context.user_data["edit_plan_id"] = plan_id
+    context.user_data["state"] = f"await_edit_plan_{field}"
+    prompts = {
+        "name": "🏷️ Send new Plan Name (e.g., <code>1 Day</code>):",
+        "price": "💰 Send new Price in ₹ (e.g., <code>250</code>):",
+        "hours": "⏱️ Send new API Time in Hours (e.g., <code>24</code>):",
+    }
+    await query.edit_message_text(
+        prompts[field],
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]),
+        parse_mode="HTML"
+    )
+
+
+async def start_add_plan(query, context, product_id: int):
+    if not is_admin(query.from_user.id):
+        return
+    context.user_data["edit_plan_prod_id"] = product_id
+    context.user_data["state"] = "await_new_plan"
+    await query.edit_message_text(
+        "➕ <b>Add New Plan</b>\n\nSend in format:\n<code>Plan Name = Price = Hours</code>\n\n"
+        "Example: <code>1 Day = 290 = 24</code>\nExample: <code>7 Days = 999 = 168</code>",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]),
+        parse_mode="HTML"
+    )
+
+
+async def delete_plan_action(query, product_id: int, plan_id: int):
+    if not is_admin(query.from_user.id):
+        return
+    db.delete_plan(plan_id)
+    await query.answer("Plan deleted!", show_alert=True)
+    await show_admin_product_plans(query, product_id)
+
+
+async def show_admin_settings(query):
+    if not is_admin(query.from_user.id):
+        return
+    text = (
+        f"⚙️ <b>Bot Settings</b>\n\n"
+        f"🏷️ Store Name: <b>{STORE_NAME}</b>\n"
+        f"💳 UPI ID: <code>{UPI_ID}</code>\n"
+        f"📞 Support: <b>{SUPPORT_USERNAME}</b>"
+    )
+    buttons = [
+        [InlineKeyboardButton("🏷️ Edit Store Name", callback_data="edit_setting:store_name")],
+        [InlineKeyboardButton("💳 Edit UPI ID", callback_data="edit_setting:upi_id")],
+        [InlineKeyboardButton("📞 Edit Support Username", callback_data="edit_setting:support_username")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="back:admin")]
+    ]
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
+
+
+async def start_edit_setting(query, context, key: str):
+    if not is_admin(query.from_user.id):
+        return
+    context.user_data["edit_setting_key"] = key
+    context.user_data["state"] = "await_edit_setting"
+    labels = {
+        "store_name": "new Store Name",
+        "upi_id": "new UPI ID",
+        "support_username": "new Support Username (e.g. @username)",
+    }
+    await query.edit_message_text(
+        f"⚙️ Send {labels.get(key, key)}:",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel_action")]]),
         parse_mode="HTML"
     )
 
@@ -1928,6 +2305,114 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await update.message.reply_text("❌ Please enter a valid amount.")
 
+    # ─── Admin Edit Product / Plan / Settings ───
+    elif state == "await_edit_prod_name":
+        if not is_admin(user_id):
+            return
+        prod_id = context.user_data.pop("edit_prod_id", None)
+        context.user_data.pop("state", None)
+        db.update_product(prod_id, name=text)
+        await update.message.reply_text(
+            f"✅ Product name updated to <b>{text}</b>.",
+            reply_markup=get_admin_keyboard(),
+            parse_mode="HTML"
+        )
+
+    elif state == "await_edit_prod_desc":
+        if not is_admin(user_id):
+            return
+        prod_id = context.user_data.pop("edit_prod_id", None)
+        context.user_data.pop("state", None)
+        desc = "" if text == "-" else text
+        db.update_product(prod_id, description=desc)
+        await update.message.reply_text(
+            "✅ Product description updated.",
+            reply_markup=get_admin_keyboard(),
+            parse_mode="HTML"
+        )
+
+    elif state == "await_edit_plan_name":
+        if not is_admin(user_id):
+            return
+        plan_id = context.user_data.pop("edit_plan_id", None)
+        context.user_data.pop("edit_plan_prod_id", None)
+        context.user_data.pop("state", None)
+        db.update_plan(plan_id, plan_name=text)
+        await update.message.reply_text(
+            f"✅ Plan name updated to <b>{text}</b>.",
+            reply_markup=get_admin_keyboard(),
+            parse_mode="HTML"
+        )
+
+    elif state == "await_edit_plan_price":
+        if not is_admin(user_id):
+            return
+        try:
+            price = float(text)
+            plan_id = context.user_data.pop("edit_plan_id", None)
+            context.user_data.pop("edit_plan_prod_id", None)
+            context.user_data.pop("state", None)
+            db.update_plan(plan_id, price=price)
+            await update.message.reply_text(
+                f"✅ Plan price updated to <b>{format_currency(price)}</b>.",
+                reply_markup=get_admin_keyboard(),
+                parse_mode="HTML"
+            )
+        except ValueError:
+            await update.message.reply_text("❌ Please enter a valid numeric price.")
+
+    elif state == "await_edit_plan_hours":
+        if not is_admin(user_id):
+            return
+        try:
+            hours = int(text)
+            plan_id = context.user_data.pop("edit_plan_id", None)
+            context.user_data.pop("edit_plan_prod_id", None)
+            context.user_data.pop("state", None)
+            db.update_plan(plan_id, api_hours=hours)
+            await update.message.reply_text(
+                f"✅ Plan time updated to <b>{hours} hours</b>.",
+                reply_markup=get_admin_keyboard(),
+                parse_mode="HTML"
+            )
+        except ValueError:
+            await update.message.reply_text("❌ Please enter a valid integer for hours.")
+
+    elif state == "await_new_plan":
+        if not is_admin(user_id):
+            return
+        try:
+            parts = [p.strip() for p in text.split("=")]
+            if len(parts) < 2:
+                raise ValueError("Invalid format")
+            plan_name = parts[0]
+            price = float(parts[1])
+            hours = int(parts[2]) if len(parts) > 2 else API_HOURS_MAP.get(plan_name)
+            prod_id = context.user_data.pop("edit_plan_prod_id", None)
+            context.user_data.pop("state", None)
+            db.add_product_plan(prod_id, plan_name, price, hours)
+            await update.message.reply_text(
+                f"✅ Plan <b>{plan_name}</b> ({format_currency(price)}, {hours or 0}h) added!",
+                reply_markup=get_admin_keyboard(),
+                parse_mode="HTML"
+            )
+        except Exception:
+            await update.message.reply_text("❌ Invalid format. Use: <code>Plan Name = Price = Hours</code>", parse_mode="HTML")
+
+    elif state == "await_edit_setting":
+        if not is_admin(user_id):
+            return
+        key = context.user_data.pop("edit_setting_key", None)
+        context.user_data.pop("state", None)
+        if key:
+            db.set_setting(key, text)
+            load_settings_from_db()
+        await update.message.reply_text(
+            f"✅ Setting <b>{key}</b> updated to <code>{text}</code>.",
+            reply_markup=get_admin_keyboard(),
+            parse_mode="HTML"
+        )
+
     else:
         await update.message.reply_text(
             "👋 Welcome! Use the menu below:",
@@ -2037,6 +2522,7 @@ def main():
 
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("admin", admin_command))
 
     application.add_handler(CallbackQueryHandler(callback_handler))
 
