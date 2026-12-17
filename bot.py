@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    ANIK STORE - TELEGRAM BOT                     ║
+║                    AFFIE PANEL STORE - TELEGRAM BOT                     ║
 ║              Gaming Store with Auto API Key Delivery             ║
 ╚══════════════════════════════════════════════════════════════════╝
 
@@ -15,7 +15,7 @@ Features:
 - Coupon System
 - Full Admin Panel
 
-Owner: @ANIKEDIT
+Owner: @Acurateff
 Store: ANIK STORE
 """
 
@@ -32,6 +32,14 @@ import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta
+
+try:
+    import psycopg2
+    import psycopg2.extras
+    HAS_PSYCOPG2 = True
+except ImportError:
+    psycopg2 = None
+    HAS_PSYCOPG2 = False
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, Dict, Any, List
 
@@ -50,7 +58,7 @@ from telegram.ext import (
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9121512806:AAH4C1KeJSdsSYHYa1s5hJpuKmC2kigwCDE")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6457616299"))
 UPI_ID = os.getenv("UPI_ID", "8985751878@yesfam")
 STORE_NAME = os.getenv("STORE_NAME", "AFFIE PANEL STORE")
@@ -74,6 +82,9 @@ API_HOURS_MAP = {
 }
 
 DB_NAME = "anik_store.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -89,21 +100,49 @@ logger = logging.getLogger(__name__)
 class Database:
     def __init__(self, db_name: str):
         self.db_name = db_name
+        self.use_postgres = bool(DATABASE_URL)
+        if self.use_postgres and not HAS_PSYCOPG2:
+            raise RuntimeError("DATABASE_URL is set but psycopg2-binary is not installed!")
         self.init_db()
         self.seed_default_data()
 
     def _connect(self):
+        if self.use_postgres:
+            return psycopg2.connect(DATABASE_URL)
         conn = sqlite3.connect(self.db_name)
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _cursor(self, conn):
+        if self.use_postgres:
+            return conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        return conn.cursor()
+
+    def _q(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.use_postgres else sql
+
+    def _scalar(self, row, default=0):
+        if row is None:
+            return default
+        if isinstance(row, dict):
+            return next(iter(row.values()))
+        return row[0]
+
+    def _insert_id(self, c, sql: str, params: tuple) -> int:
+        if self.use_postgres:
+            c.execute(self._q(sql) + " RETURNING id", params)
+            return c.fetchone()["id"]
+        c.execute(sql, params)
+        return c.lastrowid
+
     def init_db(self):
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
+        pk = "SERIAL PRIMARY KEY" if self.use_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
 
-        c.execute("""
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 telegram_id BIGINT UNIQUE NOT NULL,
                 username TEXT,
                 first_name TEXT,
@@ -116,9 +155,9 @@ class Database:
             )
         """)
 
-        c.execute("""
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS products (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 name TEXT NOT NULL,
                 group_name TEXT NOT NULL,
                 description TEXT,
@@ -130,9 +169,9 @@ class Database:
             )
         """)
 
-        c.execute("""
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS product_plans (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 product_id INTEGER NOT NULL,
                 plan_name TEXT NOT NULL,
                 price DECIMAL(10,2) NOT NULL,
@@ -141,9 +180,9 @@ class Database:
             )
         """)
 
-        c.execute("""
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS orders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 order_id TEXT UNIQUE NOT NULL,
                 user_id INTEGER NOT NULL,
                 product_id INTEGER NOT NULL,
@@ -158,9 +197,9 @@ class Database:
             )
         """)
 
-        c.execute("""
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 user_id INTEGER NOT NULL,
                 type TEXT NOT NULL,
                 amount DECIMAL(10,2) NOT NULL,
@@ -171,9 +210,9 @@ class Database:
             )
         """)
 
-        c.execute("""
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS coupons (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 code TEXT UNIQUE NOT NULL,
                 type TEXT NOT NULL,
                 value DECIMAL(10,2) NOT NULL,
@@ -189,9 +228,9 @@ class Database:
 
     def seed_default_data(self):
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         try:
-            c.execute("SELECT id FROM products WHERE name = ?", ("BALA MOD MENU",))
+            c.execute(self._q("SELECT id FROM products WHERE name = ?"), ("BALA MOD MENU",))
             if c.fetchone():
                 conn.close()
                 return
@@ -200,9 +239,9 @@ class Database:
             conn.close()
             self._recreate_tables()
             conn = self._connect()
-            c = conn.cursor()
+            c = self._cursor(conn)
 
-        c.execute("""
+        product_id = self._insert_id(c, """
             INSERT INTO products (name, group_name, description, use_api, api_version)
             VALUES (?, ?, ?, ?, ?)
         """, (
@@ -211,17 +250,16 @@ class Database:
             "⚡ Fast Delivery\n🔒 Secure License Access\n💎 Reliable Service",
             1, "v2"
         ))
-        product_id = c.lastrowid
 
         plans = [
             ("1 Hour", 25, 1), ("3 Hours", 55, 3), ("6 Hours", 95, 6),
             ("12 Hours", 190, 12), ("1 Day", 290, 24),
         ]
         for plan_name, price, hours in plans:
-            c.execute("""
+            c.execute(self._q("""
                 INSERT INTO product_plans (product_id, plan_name, price, api_hours)
                 VALUES (?, ?, ?, ?)
-            """, (product_id, plan_name, price, hours))
+            """), (product_id, plan_name, price, hours))
 
         conn.commit()
         conn.close()
@@ -229,7 +267,7 @@ class Database:
     def _recreate_tables(self):
         """Drop and recreate all tables (use with caution - deletes data)."""
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("DROP TABLE IF EXISTS orders")
         c.execute("DROP TABLE IF EXISTS product_plans")
         c.execute("DROP TABLE IF EXISTS products")
@@ -242,8 +280,8 @@ class Database:
 
     def get_user(self, telegram_id: int) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM users WHERE telegram_id = ?"), (telegram_id,))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
@@ -251,75 +289,76 @@ class Database:
     def create_user(self, telegram_id: int, username: str, first_name: str, referred_by: Optional[int] = None):
         code = self._generate_ref_code()
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
+        integrity_errors = (sqlite3.IntegrityError, psycopg2.IntegrityError) if HAS_PSYCOPG2 else (sqlite3.IntegrityError,)
         try:
-            c.execute("""
+            c.execute(self._q("""
                 INSERT INTO users (telegram_id, username, first_name, referral_code, referred_by)
                 VALUES (?, ?, ?, ?, ?)
-            """, (telegram_id, username, first_name, code, referred_by))
+            """), (telegram_id, username, first_name, code, referred_by))
             conn.commit()
-        except sqlite3.IntegrityError:
-            pass
+        except integrity_errors:
+            conn.rollback()
         conn.close()
 
     def update_balance(self, telegram_id: int, amount: float):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("UPDATE users SET balance = balance + ? WHERE telegram_id = ?", (amount, telegram_id))
+        c = self._cursor(conn)
+        c.execute(self._q("UPDATE users SET balance = balance + ? WHERE telegram_id = ?"), (amount, telegram_id))
         conn.commit()
         conn.close()
 
     def get_user_by_id(self, user_id: int) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM users WHERE id = ?"), (user_id,))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
 
     def get_user_by_ref(self, code: str) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM users WHERE referral_code = ?", (code,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM users WHERE referral_code = ?"), (code,))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
 
     def add_referral_earnings(self, telegram_id: int, amount: float):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("UPDATE users SET referral_earnings = referral_earnings + ? WHERE telegram_id = ?", (amount, telegram_id))
+        c = self._cursor(conn)
+        c.execute(self._q("UPDATE users SET referral_earnings = referral_earnings + ? WHERE telegram_id = ?"), (amount, telegram_id))
         conn.commit()
         conn.close()
 
     def increment_orders(self, telegram_id: int):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("UPDATE users SET total_orders = total_orders + 1 WHERE telegram_id = ?", (telegram_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("UPDATE users SET total_orders = total_orders + 1 WHERE telegram_id = ?"), (telegram_id,))
         conn.commit()
         conn.close()
 
     def get_all_users(self, limit: int = 50, offset: int = 0) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?", (limit, offset))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?"), (limit, offset))
         rows = c.fetchall()
         conn.close()
         return [dict(r) for r in rows]
 
     def count_users(self) -> int:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("SELECT COUNT(*) FROM users")
-        result = c.fetchone()[0]
+        result = self._scalar(c.fetchone(), 0)
         conn.close()
-        return result
+        return int(result)
 
     def get_products(self, group: Optional[str] = None) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         if group:
-            c.execute("SELECT * FROM products WHERE group_name = ? AND status = 'active' ORDER BY id", (group,))
+            c.execute(self._q("SELECT * FROM products WHERE group_name = ? AND status = 'active' ORDER BY id"), (group,))
         else:
             c.execute("SELECT * FROM products WHERE status = 'active' ORDER BY id")
         rows = c.fetchall()
@@ -328,171 +367,169 @@ class Database:
 
     def get_product(self, product_id: int) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM products WHERE id = ?", (product_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM products WHERE id = ?"), (product_id,))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
 
     def get_product_plans(self, product_id: int) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM product_plans WHERE product_id = ? ORDER BY price", (product_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM product_plans WHERE product_id = ? ORDER BY price"), (product_id,))
         rows = c.fetchall()
         conn.close()
         return [dict(r) for r in rows]
 
     def get_plan(self, plan_id: int) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM product_plans WHERE id = ?", (plan_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM product_plans WHERE id = ?"), (plan_id,))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
 
     def create_product(self, name: str, group: str, description: str, use_api: int = 1, api_version: str = "v2") -> int:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("""
+        c = self._cursor(conn)
+        product_id = self._insert_id(c, """
             INSERT INTO products (name, group_name, description, use_api, api_version)
             VALUES (?, ?, ?, ?, ?)
         """, (name, group, description, use_api, api_version))
-        product_id = c.lastrowid
         conn.commit()
         conn.close()
         return product_id
 
     def add_product_plan(self, product_id: int, plan_name: str, price: float, api_hours: Optional[int] = None):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("""
+        c = self._cursor(conn)
+        c.execute(self._q("""
             INSERT INTO product_plans (product_id, plan_name, price, api_hours)
             VALUES (?, ?, ?, ?)
-        """, (product_id, plan_name, price, api_hours))
+        """), (product_id, plan_name, price, api_hours))
         conn.commit()
         conn.close()
 
     def delete_product(self, product_id: int):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("DELETE FROM product_plans WHERE product_id = ?", (product_id,))
-        c.execute("DELETE FROM products WHERE id = ?", (product_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("DELETE FROM product_plans WHERE product_id = ?"), (product_id,))
+        c.execute(self._q("DELETE FROM products WHERE id = ?"), (product_id,))
         conn.commit()
         conn.close()
 
     def get_product_groups(self) -> List[str]:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("SELECT DISTINCT group_name FROM products WHERE status = 'active'")
         rows = c.fetchall()
         conn.close()
-        return [r[0] for r in rows]
+        return [self._scalar(r) for r in rows]
 
     def create_order(self, order_id: str, user_id: int, product_id: int, plan_id: int, 
                      plan_name: str, price: float, key_code: Optional[str] = None,
                      android_id: Optional[str] = None, api_response: Optional[str] = None) -> str:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("""
+        c = self._cursor(conn)
+        c.execute(self._q("""
             INSERT INTO orders (order_id, user_id, product_id, plan_id, plan_name, price, key_code, android_id, api_response)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (order_id, user_id, product_id, plan_id, plan_name, price, key_code, android_id, api_response))
+        """), (order_id, user_id, product_id, plan_id, plan_name, price, key_code, android_id, api_response))
         conn.commit()
         conn.close()
         return order_id
 
     def get_user_orders(self, user_id: int, status: Optional[str] = None) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         if status:
-            c.execute("""
+            c.execute(self._q("""
                 SELECT o.*, p.name as product_name 
                 FROM orders o JOIN products p ON o.product_id = p.id 
                 WHERE o.user_id = ? AND o.status = ? ORDER BY o.created_at DESC
-            """, (user_id, status))
+            """), (user_id, status))
         else:
-            c.execute("""
+            c.execute(self._q("""
                 SELECT o.*, p.name as product_name 
                 FROM orders o JOIN products p ON o.product_id = p.id 
                 WHERE o.user_id = ? ORDER BY o.created_at DESC
-            """, (user_id,))
+            """), (user_id,))
         rows = c.fetchall()
         conn.close()
         return [dict(r) for r in rows]
 
     def get_all_orders(self, limit: int = 50) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("""
+        c = self._cursor(conn)
+        c.execute(self._q("""
             SELECT o.*, p.name as product_name, u.username, u.telegram_id
             FROM orders o JOIN products p ON o.product_id = p.id 
             JOIN users u ON o.user_id = u.id ORDER BY o.created_at DESC LIMIT ?
-        """, (limit,))
+        """), (limit,))
         rows = c.fetchall()
         conn.close()
         return [dict(r) for r in rows]
 
     def get_total_revenue(self) -> float:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'completed'")
-        result = c.fetchone()[0]
+        result = self._scalar(c.fetchone(), 0)
         conn.close()
         return float(result)
 
     def get_today_sales(self) -> float:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         today = datetime.now().strftime("%Y-%m-%d")
-        c.execute("SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'completed' AND DATE(created_at) = ?", (today,))
-        result = c.fetchone()[0]
+        c.execute(self._q("SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'completed' AND DATE(created_at) = ?"), (today,))
+        result = self._scalar(c.fetchone(), 0)
         conn.close()
         return float(result)
 
     def create_transaction(self, user_id: int, amount: float, type_: str = "recharge") -> int:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("INSERT INTO transactions (user_id, type, amount) VALUES (?, ?, ?)", (user_id, type_, amount))
-        tx_id = c.lastrowid
+        c = self._cursor(conn)
+        tx_id = self._insert_id(c, "INSERT INTO transactions (user_id, type, amount) VALUES (?, ?, ?)", (user_id, type_, amount))
         conn.commit()
         conn.close()
         return tx_id
 
     def update_transaction(self, tx_id: int, screenshot: Optional[str] = None, utr: Optional[str] = None):
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         if screenshot:
-            c.execute("UPDATE transactions SET screenshot_file_id = ? WHERE id = ?", (screenshot, tx_id))
+            c.execute(self._q("UPDATE transactions SET screenshot_file_id = ? WHERE id = ?"), (screenshot, tx_id))
         if utr:
-            c.execute("UPDATE transactions SET utr = ? WHERE id = ?", (utr, tx_id))
+            c.execute(self._q("UPDATE transactions SET utr = ? WHERE id = ?"), (utr, tx_id))
         conn.commit()
         conn.close()
 
     def approve_transaction(self, tx_id: int):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("UPDATE transactions SET status = 'approved' WHERE id = ?", (tx_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("UPDATE transactions SET status = 'approved' WHERE id = ?"), (tx_id,))
         conn.commit()
         conn.close()
 
     def reject_transaction(self, tx_id: int):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("UPDATE transactions SET status = 'rejected' WHERE id = ?", (tx_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("UPDATE transactions SET status = 'rejected' WHERE id = ?"), (tx_id,))
         conn.commit()
         conn.close()
 
     def get_transaction(self, tx_id: int) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM transactions WHERE id = ?"), (tx_id,))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
 
     def get_pending_transactions(self) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("""
             SELECT t.*, u.telegram_id, u.username
             FROM transactions t JOIN users u ON t.user_id = u.id
@@ -504,43 +541,43 @@ class Database:
 
     def get_total_pending_amount(self) -> float:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE status = 'pending'")
-        result = c.fetchone()[0]
+        result = self._scalar(c.fetchone(), 0)
         conn.close()
         return float(result)
 
     def get_coupon(self, code: str) -> Optional[Dict]:
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("SELECT * FROM coupons WHERE code = ? AND (expiry_date IS NULL OR expiry_date > datetime('now'))", (code.upper(),))
+        c = self._cursor(conn)
+        c.execute(self._q("SELECT * FROM coupons WHERE code = ? AND (expiry_date IS NULL OR expiry_date > CURRENT_TIMESTAMP)"), (code.upper(),))
         row = c.fetchone()
         conn.close()
         return dict(row) if row else None
 
     def use_coupon(self, code: str):
         conn = self._connect()
-        c = conn.cursor()
-        c.execute("UPDATE coupons SET used_count = used_count + 1 WHERE code = ?", (code.upper(),))
+        c = self._cursor(conn)
+        c.execute(self._q("UPDATE coupons SET used_count = used_count + 1 WHERE code = ?"), (code.upper(),))
         conn.commit()
         conn.close()
 
     def create_coupon(self, code: str, type_: str, value: float, expiry_days: Optional[int] = None, limit: int = 1):
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         expiry = None
         if expiry_days:
             expiry = (datetime.now() + timedelta(days=expiry_days)).strftime("%Y-%m-%d %H:%M:%S")
-        c.execute("""
+        c.execute(self._q("""
             INSERT INTO coupons (code, type, value, expiry_date, usage_limit)
             VALUES (?, ?, ?, ?, ?)
-        """, (code.upper(), type_, value, expiry, limit))
+        """), (code.upper(), type_, value, expiry, limit))
         conn.commit()
         conn.close()
 
     def get_all_coupons(self) -> List[Dict]:
         conn = self._connect()
-        c = conn.cursor()
+        c = self._cursor(conn)
         c.execute("SELECT * FROM coupons ORDER BY created_at DESC")
         rows = c.fetchall()
         conn.close()
